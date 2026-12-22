@@ -1,0 +1,143 @@
+name: ZIP to GitHub Pages (auto build)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - site.zip
+      - .github/workflows/deploy.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Unpack site.zip
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
+          import os, stat
+          
+          archive = Path("site.zip")
+          if not archive.is_file():
+              raise SystemExit("ERROR: Upload a file named site.zip to the repository root.")
+          
+          root = Path("_source")
+          root.mkdir(exist_ok=True)
+          max_total = 600 * 1024 * 1024
+          max_files = 6000
+          total = 0
+          with ZipFile(archive) as z:
+              entries = z.infolist()
+              if len(entries) > max_files:
+                  raise SystemExit("ZIP contains too many entries.")
+              for item in entries:
+                  path = PurePosixPath(item.filename.replace("\\", "/"))
+                  if path.is_absolute() or ".." in path.parts or not path.parts:
+                      raise SystemExit(f"Unsafe ZIP path: {item.filename}")
+                  if path.parts[0] == "__MACOSX" or path.name == ".DS_Store":
+                      continue
+                  if stat.S_ISLNK((item.external_attr >> 16) & 0xffff):
+                      raise SystemExit(f"Symbolic links not allowed: {item.filename}")
+                  total += item.file_size
+                  if total > max_total:
+                      raise SystemExit("Unpacked ZIP is too large (max 600 MB).")
+                  target = root.joinpath(*path.parts)
+                  if item.is_dir():
+                      target.mkdir(parents=True, exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      with z.open(item) as source, open(target, "wb") as dest:
+                          from shutil import copyfileobj
+                          copyfileobj(source, dest)
+          
+          source = root
+          for _ in range(4):
+              if (source / "index.html").is_file() or (source / "package.json").is_file() or (source / "dist/index.html").is_file() or (source / "build/index.html").is_file():
+                  break
+              children = [p for p in source.iterdir() if p.name not in ("__MACOSX", ".DS_Store")]
+              if len(children) != 1 or not children[0].is_dir():
+                  raise SystemExit("ZIP should contain index.html or package.json at its root, or inside a single top folder.")
+              source = children[0]
+          else:
+              raise SystemExit("Could not locate site files.")
+          
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"SITE_SOURCE={source.resolve()}\n")
+          print(f"Unpacked: {source}, total {round(total/1024/1024,1)} MB")
+          PY
+
+      - name: Build site or copy ready-made HTML
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$SITE_SOURCE"
+          mkdir -p "$GITHUB_WORKSPACE/_site"
+          if [[ -f package.json ]] && node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.build ? 0 : 1)"; then
+            echo "package.json + build script detected, running npm build..."
+            if [[ -f package-lock.json ]]; then
+              npm ci --no-audit --no-fund
+            else
+              npm install --no-audit --no-fund
+            fi
+            npm run build
+            if [[ -f dist/index.html ]]; then
+              cp -a dist/. "$GITHUB_WORKSPACE/_site/"
+            elif [[ -f build/index.html ]]; then
+              cp -a build/. "$GITHUB_WORKSPACE/_site/"
+            elif [[ -f out/index.html ]]; then
+              cp -a out/. "$GITHUB_WORKSPACE/_site/"
+            else
+              echo "ERROR: Build completed, but dist/, build/ or out/ has no index.html."
+              exit 1
+            fi
+          elif [[ -f index.html ]]; then
+            echo "Plain HTML site detected. No build needed."
+            cp -a . "$GITHUB_WORKSPACE/_site/"
+          elif [[ -f dist/index.html ]]; then
+            cp -a dist/. "$GITHUB_WORKSPACE/_site/"
+          elif [[ -f build/index.html ]]; then
+            cp -a build/. "$GITHUB_WORKSPACE/_site/"
+          else
+            echo "ERROR: No index.html or supported build output found."
+            exit 1
+          fi
+          rm -rf "$GITHUB_WORKSPACE/_site/.github" "$GITHUB_WORKSPACE/_site/.git" "$GITHUB_WORKSPACE/_site/node_modules"
+          touch "$GITHUB_WORKSPACE/_site/.nojekyll"
+          test -f "$GITHUB_WORKSPACE/_site/index.html" || { echo "index.html missing from published site"; exit 1; }
+          echo "Ready to publish:"
+          ls -lah "$GITHUB_WORKSPACE/_site" | head -30
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload site
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: ./_site
+
+      - name: Deploy to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v4
